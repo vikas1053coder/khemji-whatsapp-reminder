@@ -1072,7 +1072,8 @@ def get_item_transaction_history(category_label, item_name, from_date, to_date):
                         ("rm_transfer_out", "Moved out"), ("sale", "Sold"),
                         ("rm_count_in", "Count correction (+)"), ("rm_count_out", "Count correction (-)")],
         "Semi-Finished": [("ms_wire_produced", "Produced"), ("scrap_produced", "Produced"),
-                          ("receipt_semi_finished", "Received"), ("ms_wire_consumed", "Issued"), ("sale", "Sold")],
+                          ("receipt_semi_finished", "Received"), ("ms_wire_consumed", "Issued"), ("sale", "Sold"),
+                          ("ms_wire_adjust_in", "Count correction (+)"), ("ms_wire_adjust_out", "Count correction (-)")],
         "Finished Goods": [("production", "Produced"), ("receipt_finished_goods", "Received"), ("sale", "Sold")],
     }
     conn = get_db_connection()
@@ -1320,6 +1321,23 @@ def compute_semi_finished_weighted_avg(month_str, raw_material_rate):
     ms_wire_input_rate = (raw_material_rate / MS_WIRE_CONVERSION_FACTOR) if raw_material_rate else 0.0
     added_value = round(added_qty * ms_wire_input_rate, 2)
 
+    # MS Wire that was BOUGHT: its kg and the price actually paid join the pool, so the
+    # weighted average blends own-drawn and bought wire. Applies from MS_WIRE_PURCHASE_COST_FROM.
+    bought_qty, bought_value = 0.0, 0.0
+    if month_str >= MS_WIRE_PURCHASE_COST_FROM:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT COALESCE(SUM(li.quantity),0), COALESCE(SUM(COALESCE(NULLIF(li.total_amount,0), li.quantity * COALESCE(li.price,0))),0)
+            FROM line_items li JOIN submissions s ON li.batch_id = s.batch_id
+            WHERE li.category='receipt_semi_finished' AND li.item_name='MS Wire' AND TO_CHAR(s.entry_date,'YYYY-MM')=%s
+        """, (month_str,))
+        row = cur.fetchone()
+        cur.close()
+        bought_qty, bought_value = float(row[0]), float(row[1])
+        added_qty += bought_qty
+        added_value = round(added_value + bought_value, 2)
+
     total_qty = opening_qty + added_qty
     total_value = opening_value + added_value
     weighted_avg_rate = round(total_value / total_qty, 4) if total_qty > 0 else 0.0
@@ -1330,7 +1348,8 @@ def compute_semi_finished_weighted_avg(month_str, raw_material_rate):
     store_category_rate("Semi-Finished", month_str, weighted_avg_rate, opening_qty, opening_value, closing_qty, closing_value)
     return {"opening_qty": round(opening_qty, 2), "opening_value": round(opening_value, 2),
             "weighted_avg_rate": weighted_avg_rate, "closing_qty": round(closing_qty, 2), "closing_value": closing_value,
-            "added_qty": round(added_qty, 2), "added_value": round(added_value, 2)}
+            "added_qty": round(added_qty, 2), "added_value": round(added_value, 2),
+            "bought_qty": round(bought_qty, 2), "bought_value": round(bought_value, 2)}
 
 
 def compute_pnl(month_str, manual_opening_fg_value=None):
@@ -1409,7 +1428,8 @@ def compute_pnl(month_str, manual_opening_fg_value=None):
     ms_wire_sold_profit = round(ms_wire_sale_revenue_for_cost - ms_wire_sold_cost, 2)
 
     # --- COGM: Cost of Goods Manufactured (accounts for MS Wire carried over between months) ---
-    cogm = round(ms_wire_opening_value + total_manufacturing_cost - ms_wire_closing_value - ms_wire_sold_cost, 2)
+    ms_wire_bought_value = sf.get("bought_value", 0.0)
+    cogm = round(ms_wire_opening_value + total_manufacturing_cost + ms_wire_bought_value - ms_wire_closing_value - ms_wire_sold_cost, 2)
 
     # --- Finished Goods produced this month (Kg), for the Cost/Kg rate ---
     fg_produced_kg = sum_category_qty_for_month("production", month_str)
@@ -1511,6 +1531,7 @@ def compute_pnl(month_str, manual_opening_fg_value=None):
         "total_manufacturing_cost": total_manufacturing_cost,
         "ms_wire_opening_qty": round(ms_wire_opening_qty, 2), "ms_wire_closing_qty": round(ms_wire_closing_qty, 2),
         "ms_wire_opening_value": ms_wire_opening_value, "ms_wire_closing_value": ms_wire_closing_value,
+        "ms_wire_bought_qty": sf.get("bought_qty", 0.0), "ms_wire_bought_value": ms_wire_bought_value,
         "cogm": cogm, "fg_produced_kg": round(fg_produced_kg, 2), "cost_per_kg_this_month": cost_per_kg_this_month,
         "fg_opening_qty": round(fg_opening_qty, 2), "fg_closing_qty": round(fg_closing_qty, 2),
         "fg_opening_value": fg_opening_value, "fg_closing_value": fg_closing_value,
@@ -1677,8 +1698,10 @@ def compute_in_out_for_date(category_label, item_name, date_str):
         sales_map, _, _ = get_sales_summary_for_date(date_str)
         in_amt = (sum_qty_for_date("receipt_semi_finished", item_name, date_str)
                   + sum_qty_for_date("ms_wire_produced", item_name, date_str)
-                  + sum_qty_for_date("scrap_produced", item_name, date_str))
-        out_amt = sum_qty_for_date("ms_wire_consumed", item_name, date_str) + sales_map.get(item_name, 0.0)
+                  + sum_qty_for_date("scrap_produced", item_name, date_str)
+                  + sum_qty_for_date("ms_wire_adjust_in", item_name, date_str))
+        out_amt = (sum_qty_for_date("ms_wire_consumed", item_name, date_str) + sales_map.get(item_name, 0.0)
+                   + sum_qty_for_date("ms_wire_adjust_out", item_name, date_str))
         return in_amt, out_amt
     else:
         sales_map, _, _ = get_sales_summary_for_date(date_str)
@@ -1824,8 +1847,10 @@ def compute_stock(selected_date=None):
             produced_map = sum_qty_by_item_for_date("ms_wire_produced", date_str)
             scrap_map = sum_qty_by_item_for_date("scrap_produced", date_str)
             consumed_map = sum_qty_by_item_for_date("ms_wire_consumed", date_str)
-            in_map = {i: receipts_map.get(i, 0.0) + produced_map.get(i, 0.0) + scrap_map.get(i, 0.0) for i in items}
-            out_map = {i: consumed_map.get(i, 0.0) + sales_map.get(i, 0.0) for i in items}
+            adj_in_map = sum_qty_by_item_for_date("ms_wire_adjust_in", date_str)
+            adj_out_map = sum_qty_by_item_for_date("ms_wire_adjust_out", date_str)
+            in_map = {i: receipts_map.get(i, 0.0) + produced_map.get(i, 0.0) + scrap_map.get(i, 0.0) + adj_in_map.get(i, 0.0) for i in items}
+            out_map = {i: consumed_map.get(i, 0.0) + sales_map.get(i, 0.0) + adj_out_map.get(i, 0.0) for i in items}
         else:
             sales_map, _, _ = get_sales_summary_for_date(date_str)
             produced_fg_map = sum_qty_by_item_for_date("production", date_str)
@@ -2701,6 +2726,7 @@ def submit_production():
 
 
 # ---------- Electricity & Wire Rod ----------
+MS_WIRE_PURCHASE_COST_FROM = "2026-11"  # months from this one on include bought MS Wire cost in the MS Wire rate
 MS_WIRE_SCALING_PERCENT = 2.0
 MS_WIRE_SCRAP_PERCENT = 2.0
 MS_WIRE_CONVERSION_FACTOR = round(1 - (MS_WIRE_SCALING_PERCENT + MS_WIRE_SCRAP_PERCENT) / 100, 4)  # 0.96
@@ -4319,6 +4345,7 @@ DASHBOARD_HTML = BASE_STYLE + """
     <a class="side-link" href="/move-old-stock?key={{ admin_key }}">&#128260; Move Old Stock to Makes</a>
     {% if not hide_money %}<a class="side-link" href="/set-opening-value?key={{ admin_key }}">&#128176; Opening Value (P&amp;L)</a>{% endif %}
     {% if not hide_money %}<a class="side-link" href="/set-semi-finished-stock?key={{ admin_key }}">&#128230; MS Wire / Scrap Stock</a>{% endif %}
+    {% if not hide_money %}<a class="side-link" href="/ms-wire-count?key={{ admin_key }}">&#9878;&#65039; MS Wire / Scrap Physical Count</a>{% endif %}
     {% if not hide_money %}<a class="side-link" href="/maintenance-dashboard?key={{ admin_key }}">&#128736; Maintenance</a>{% endif %}
     {% if not hide_money %}<a class="side-link" href="/log-expense?key={{ admin_key }}">&#128179; Log Expense</a>{% endif %}
     <div class="side-divider"></div>
@@ -5395,7 +5422,7 @@ DELETE_SUBMISSION_CONFIRM_HTML = BASE_STYLE + """
     <input type="hidden" name="from_date" value="{{ from_date }}">
     <input type="hidden" name="to_date" value="{{ to_date }}">
     <div style="display:flex;gap:10px;margin-top:10px;">
-      <a href="{% if back == 'dup' %}/check-duplicates?key={{ admin_key }}&from_date={{ from_date }}&to_date={{ to_date }}{% elif back == 'move' %}/move-old-stock?key={{ admin_key }}{% else %}/dashboard?key={{ admin_key }}{% endif %}" style="flex:1;text-align:center;padding:15px 0;background:var(--ink);color:white;border-radius:8px;text-decoration:none;font-weight:700;text-transform:uppercase;">Cancel</a>
+      <a href="{% if back == 'dup' %}/check-duplicates?key={{ admin_key }}&from_date={{ from_date }}&to_date={{ to_date }}{% elif back == 'move' %}/move-old-stock?key={{ admin_key }}{% elif back == 'mscount' %}/ms-wire-count?key={{ admin_key }}{% else %}/dashboard?key={{ admin_key }}{% endif %}" style="flex:1;text-align:center;padding:15px 0;background:var(--ink);color:white;border-radius:8px;text-decoration:none;font-weight:700;text-transform:uppercase;">Cancel</a>
       <button type="submit" style="flex:1;padding:15px 0;background:var(--bad);color:white;border:none;border-radius:8px;font-weight:700;text-transform:uppercase;cursor:pointer;">Yes, Delete All {{ items|length }} Items</button>
     </div>
   </form>
@@ -5511,6 +5538,8 @@ def confirm_delete_submission():
 
     if request.form.get("back") == "move":
         dest = f"/move-old-stock?key={active_key()}"
+    elif request.form.get("back") == "mscount":
+        dest = f"/ms-wire-count?key={active_key()}"
     elif request.form.get("back") == "dup":
         dest = (f"/check-duplicates?key={active_key()}&from_date={quote(request.form.get('from_date', ''))}"
                 f"&to_date={quote(request.form.get('to_date', ''))}")
@@ -5738,6 +5767,7 @@ PNL_REPORT_HTML = BASE_STYLE + """
   <div class="pnl-section-title"><span class="pnl-section-num">2</span> Cost of Goods Manufactured (COGM)</div>
   <div class="pnl-row"><span>Opening MS Wire ({{ pnl.ms_wire_opening_qty }} kg)</span><span>Rs. {{ pnl.ms_wire_opening_value }}</span></div>
   <div class="pnl-row"><span>+ Total Manufacturing Cost</span><span>Rs. {{ pnl.total_manufacturing_cost }}</span></div>
+  {% if pnl.ms_wire_bought_qty %}<div class="pnl-row"><span>+ MS Wire Purchased ({{ pnl.ms_wire_bought_qty }} kg, at the price entered)</span><span>Rs. {{ pnl.ms_wire_bought_value }}</span></div>{% endif %}
   <div class="pnl-row"><span>&minus; Closing MS Wire ({{ pnl.ms_wire_closing_qty }} kg)</span><span>Rs. {{ pnl.ms_wire_closing_value }}</span></div>
   <div class="pnl-row"><span>&minus; MS Wire Sold Directly ({{ pnl.ms_wire_sold_qty }} kg, at its own rate)</span><span>Rs. {{ pnl.ms_wire_sold_cost }}</span></div>
   <div class="pnl-detail-block">MS Wire's own weighted-average rate this month: Rs. {{ pnl.sf_weighted_avg_rate }}/kg (independent from Wire Rod's rate, carries forward automatically). MS Wire sold directly is carved out here so it never inflates Finished Goods' Cost of Production - its own profit is shown separately below.</div>
@@ -8283,6 +8313,119 @@ def submit_move_old_stock():
     if is_date_already_closed(date_str):
         cascade_reclose_from_date(date_str)
     return redirect(f"/move-old-stock?key={active_key()}&saved=1")
+
+
+# ---------- MS Wire / Scrap physical count ----------
+# Enter the REAL weighed stock for any past date. The app records only the difference as a
+# visible correction entry on that date (0 cost entered by hand: it is valued at the month's
+# MS Wire rate), and every day after it is recalculated. Nothing else is touched.
+MS_COUNT_HTML = BASE_STYLE + """
+<div class="card wide">
+  <h1>MS Wire / Scrap Physical Count</h1>
+  <p class="subtitle">Enter the real stock at the END of a date. The app records the difference as a correction on that date and recalculates every day after it. Use it for month-ends.</p>
+  {% if saved %}<div class="alert-panel all-clear"><div class="alert-title">&#9989; Saved. Stock is recalculated from that date.</div></div>{% endif %}
+  <form method="GET" style="margin-bottom:6px;">
+    <input type="hidden" name="key" value="{{ admin_key }}">
+    <label>Item</label>
+    <select name="item" onchange="this.form.submit()">
+      {% for i in items %}<option value="{{ i }}" {{ 'selected' if i == item else '' }}>{{ i }}</option>{% endfor %}
+    </select>
+    <label>Date (end of day)</label>
+    <input type="date" name="date" value="{{ date }}" max="{{ today }}" onchange="this.form.submit()">
+  </form>
+  <p style="font-size:15px;margin:10px 0;">The app shows <b>{{ system_kg }} kg</b> of {{ item }} at the end of {{ date }}.</p>
+  <form method="POST" action="/submit-ms-wire-count" onsubmit="return checkCount();">
+    <input type="hidden" name="key" value="{{ admin_key }}">
+    <input type="hidden" name="item" value="{{ item }}">
+    <input type="hidden" name="date" value="{{ date }}">
+    <label>Real stock at end of {{ date }} (kg)</label>
+    <input type="number" step="any" id="phys" name="physical_kg" required>
+    <p id="diffLine" style="font-size:14px;margin:8px 0 12px;"></p>
+    <button class="submit" type="submit">Save Count</button>
+  </form>
+  <script>
+    var SYS = {{ system_kg }};
+    var physEl = document.getElementById('phys');
+    function fmt(n) { return Number(n).toLocaleString('en-IN', {maximumFractionDigits: 2}); }
+    physEl.addEventListener('input', function () {
+      var v = parseFloat(physEl.value), el = document.getElementById('diffLine');
+      if (isNaN(v)) { el.textContent = ''; return; }
+      var d = v - SYS;
+      el.textContent = d === 0 ? 'No difference - nothing will be recorded.' :
+        'Correction to be recorded: ' + (d > 0 ? '+' : '') + fmt(d) + ' kg';
+    });
+    function checkCount() {
+      var v = parseFloat(physEl.value);
+      if (isNaN(v)) { return false; }
+      var d = v - SYS;
+      if (d === 0) { return true; }
+      return window.confirm('Record a correction of ' + (d > 0 ? '+' : '') + fmt(d) + ' kg for {{ item }} on {{ date }}? Every later day is recalculated.');
+    }
+  </script>
+
+  {% if history %}
+  <h2 class="section" style="margin-top:28px;">Earlier counts</h2>
+  {% for h in history %}
+  <div style="border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-bottom:8px;">
+    <div style="font-size:13px;color:var(--ink-soft);">{{ h.date }} &middot; {{ h.operator }}</div>
+    <div style="font-size:14px;">{{ h.item }}: <b>{{ '+' if h.delta > 0 else '' }}{{ h.delta }} kg</b></div>
+    <a href="/delete-submission?batch_id={{ h.batch_id }}&key={{ admin_key }}&back=mscount" style="color:var(--bad);font-size:13px;font-weight:700;">Undo this count</a>
+  </div>
+  {% endfor %}
+  {% endif %}
+  <a class="side-link" href="/dashboard?key={{ admin_key }}">&larr; Back to dashboard</a>
+</div>
+"""
+
+
+@app.route("/ms-wire-count", methods=["GET"])
+def ms_wire_count():
+    if not key_ok(request.args.get("key")) or is_manager():
+        abort(403)
+    today = now_ist().strftime("%Y-%m-%d")
+    items = ["MS Wire", "Scrap"]
+    item = request.args.get("item") if request.args.get("item") in items else "MS Wire"
+    date = request.args.get("date") or today
+    if date > today:
+        date = today
+    system_kg = round(get_item_balance_on_date("Semi-Finished", item, date), 2)
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT s.batch_id, s.entry_date, s.operator, li.category, li.item_name, li.quantity
+        FROM submissions s JOIN line_items li ON li.batch_id = s.batch_id
+        WHERE s.form_type='ms_count' ORDER BY s.entry_date DESC, s.entry_time DESC LIMIT 15
+    """)
+    history = [{"batch_id": str(r[0]), "date": str(r[1]), "operator": r[2], "item": r[4],
+                "delta": round(float(r[5]) * (1 if r[3] == "ms_wire_adjust_in" else -1), 2)} for r in cur.fetchall()]
+    cur.close()
+    return render_template_string(MS_COUNT_HTML, admin_key=active_key(), items=items, item=item, date=date, today=today,
+                                   system_kg=system_kg, history=history, saved=bool(request.args.get("saved")))
+
+
+@app.route("/submit-ms-wire-count", methods=["POST"])
+def submit_ms_wire_count():
+    if not key_ok(request.form.get("key")) or is_manager():
+        abort(403)
+    today = now_ist().strftime("%Y-%m-%d")
+    item = request.form.get("item", "")
+    date = request.form.get("date", "")
+    if item not in ("MS Wire", "Scrap") or not date or date > today:
+        abort(400)
+    physical = safe_float(request.form.get("physical_kg", ""))
+    diff = round(physical - get_item_balance_on_date("Semi-Finished", item, date), 2)
+    if abs(diff) >= 0.005:
+        batch_id = str(uuid.uuid4())
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("INSERT INTO submissions (batch_id, form_type, entry_date, entry_time, operator) VALUES (%s,%s,%s,%s,%s)",
+                    (batch_id, "ms_count", date, "23:59:00", "Admin"))
+        cur.execute("INSERT INTO line_items (batch_id, category, item_name, quantity) VALUES (%s,%s,%s,%s)",
+                    (batch_id, "ms_wire_adjust_in" if diff > 0 else "ms_wire_adjust_out", item, abs(diff)))
+        conn.commit()
+        cur.close()
+        maybe_recascade_for_date(date)
+    return redirect(f"/ms-wire-count?key={active_key()}&item={quote(item)}&date={date}&saved=1")
 
 
 # ---------- Manual test trigger ----------
